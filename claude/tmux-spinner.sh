@@ -2,16 +2,58 @@
 # usage: tmux-spinner.sh start|busy|done|wait|end
 
 # Background (daemon-hosted) sessions don't run inside the pane, so they have no
-# TMUX_PANE: find the pane showing them via its `claude attach <id>` process.
+# TMUX_PANE. The pane viewing one (`claude agents` / `claude attach`) carries the
+# session's name as its pane title, so find the pane whose title matches.
 if [ -z "$TMUX_PANE" ] || [ "$CLAUDE_CODE_SESSION_KIND" = bg ]; then
   TMUX_PANE=
   [ -t 0 ] && exit 0
   sid=$(sed -n 's/.*"session_id" *: *"\([^"]*\)".*/\1/p' | head -1)
-  [ -z "$sid" ] && exit 0
-  tty=$(ps -axo tty=,command= | awk -v sid="$sid" '
-    { for (i = 2; i < NF; i++) if ($i == "attach" && length($(i+1)) >= 8 && index(sid, $(i+1)) == 1) { print $1; exit } }')
-  [ -z "$tty" ] || [ "$tty" = "??" ] && exit 0
-  TMUX_PANE=$(tmux list-panes -a -F '#{pane_tty} #{pane_id}' 2>/dev/null | awk -v t="/dev/$tty" '$1 == t { print $2; exit }')
+  [ -n "$sid" ] || exit 0
+  jobs="$HOME/.claude/jobs"
+  state="${CLAUDE_JOB_DIR:-$jobs/${sid:0:8}}/state.json"
+
+  # title_in <pane title> <state.json...>: is that title the name of one of those sessions?
+  title_in() {
+    local title=$1 t; shift
+    # the title may carry a leading status glyph ("✳ name"): try with and without it
+    for t in "$title" "${title#* }"; do
+      t=${t//\\/\\\\}; t=${t//\"/\\\"}
+      [ -n "$t" ] && grep -qsF "\"name\": \"$t\"" "$@" && return 0
+    done
+    return 1
+  }
+
+  panes=$(tmux list-panes -a -F '#{pane_id}|#{pane_tty}|#{@cld_sid}|#{pane_title}' 2>/dev/null)
+  found=
+  # 1. the pane titled with this session's name
+  while IFS='|' read -r pane tty cached title; do
+    title_in "$title" "$state" && { found=$pane; break; }
+  done <<< "$panes"
+  # 2. the pane this session was last seen in, unless it now shows another session
+  if [ -z "$found" ]; then
+    while IFS='|' read -r pane tty cached title; do
+      [ "$cached" = "$sid" ] && ! title_in "$title" "$jobs"/*/state.json && { found=$pane; break; }
+    done <<< "$panes"
+  fi
+  # 3. a brand-new session has no name yet: take the only viewer pane that isn't
+  #    showing a named session
+  if [ -z "$found" ] && ! grep -qs '"name": "' "$state"; then
+    viewers=$(ps -axo tty=,command= | awk '/claude (agents|attach)/ { print "/dev/" $1 }')
+    n=0
+    while IFS='|' read -r pane tty cached title; do
+      echo "$viewers" | grep -qx "$tty" || continue
+      title_in "$title" "$jobs"/*/state.json && continue
+      n=$((n + 1)); cand=$pane
+    done <<< "$panes"
+    [ "$n" = 1 ] && found=$cand
+  fi
+
+  if [ -z "$found" ]; then
+    [ "$1" = busy ] || echo "$(date '+%F %T') $1 sid=$sid: no pane found; name: $(grep -s '"name"' "$state" | tr -s ' '); panes: $(echo "$panes" | tr '\n' ';')" >> /tmp/claude-spinner.log
+    exit 0
+  fi
+  tmux set -p -t "$found" @cld_sid "$sid"
+  TMUX_PANE=$found
 fi
 [ -z "$TMUX_PANE" ] && exit 0
 
