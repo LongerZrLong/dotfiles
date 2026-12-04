@@ -66,12 +66,14 @@ if [ "$1" = busy ]; then
   set -- start
 fi
 
-# Remember the window's original name once (e.g. "cld")
-base=$(tmux show -wqv -t "$win" @cld_base)
-if [ -z "$base" ]; then
-  base=$(tmux display -p -t "$win" '#{window_name}')
-  tmux set -w -t "$win" @cld_base "$base"
-fi
+# Set $base to the window's current name minus any status we appended, so a
+# manual rename is picked up. Fails if the window is gone.
+read_base() {
+  base=$(tmux display -p -t "$win" '#{window_name}' 2>/dev/null) || return 1
+  case "$base" in
+    *" ✓"|*" ?"|*" ⠋"|*" ⠙"|*" ⠹"|*" ⠸"|*" ⠼"|*" ⠴"|*" ⠦"|*" ⠧"|*" ⠇"|*" ⠏") base=${base% *} ;;
+  esac
+}
 
 stop_spinner() {
   local pid
@@ -94,14 +96,14 @@ case "$1" in
     (
       frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
       i=0
-      while owns_pidfile && tmux rename-window -t "$win" "$base ${frames[i]}" 2>/dev/null; do
+      while owns_pidfile && read_base && tmux rename-window -t "$win" "$base ${frames[i]}" 2>/dev/null; do
         i=$(( (i + 1) % ${#frames[@]} ))
         sleep 0.25
       done
     ) </dev/null >/dev/null 2>&1 &
     echo "$token $!" > "$pidfile"
     ;;
-  done) stop_spinner; tmux rename-window -t "$win" "$base ✓" ;;
-  wait) stop_spinner; tmux rename-window -t "$win" "$base ?" ;;
-  end)  stop_spinner; tmux rename-window -t "$win" "$base"; tmux set -wu -t "$win" @cld_base ;;
+  done) stop_spinner; read_base && tmux rename-window -t "$win" "$base ✓" ;;
+  wait) stop_spinner; read_base && tmux rename-window -t "$win" "$base ?" ;;
+  end)  stop_spinner; read_base && tmux rename-window -t "$win" "$base"; tmux set -wu -t "$win" @cld_base ;;
 esac
